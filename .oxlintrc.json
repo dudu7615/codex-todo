@@ -1,0 +1,47 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "ignorePatterns": ["dist/**", "node_modules/**", "coverage/**"],
+  "plugins": ["typescript", "unicorn", "oxc", "import"],
+  "categories": {
+    "correctness": "error"
+  },
+  "rules": {
+    "no-console": "error",
+    "eqeqeq": ["error", "always"],
+    "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-assertion": "error",
+    "typescript/no-namespace": "error",
+    "typescript/consistent-type-imports": "error",
+    "typescript/no-require-imports": "error",
+    "typescript/no-var-requires": "error"
+  },
+  "overrides": [
+    {
+      "files": ["src/**/*.ts", "contracts/**/*.ts", "tests/**/*.ts", "scripts/**/*.mjs"],
+      "env": {
+        "es2022": true,
+        "node": true
+      }
+    },
+    {
+      "files": ["web/**/*.ts"],
+      "env": {
+        "browser": true,
+        "es2022": true
+      },
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["../src/*", "../../src/*", "src/*"],
+                "message": "The widget must import shared contracts instead of server modules."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

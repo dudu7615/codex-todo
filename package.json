@@ -1,0 +1,33 @@
+{
+  "name": "codex-todo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Codex Todo plugin with MCP tools and a standalone Todo panel UI.",
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "test": "vitest run",
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "lint": "oxlint --deny-warnings"
+  },
+  "dependencies": {
+    "@logtape/logtape": "^2.4.3",
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "oxlint": "^1.100.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "license": "MIT"
+}

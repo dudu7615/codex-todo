@@ -1,0 +1,297 @@
+name: release
+
+# 合并或直接推送到 main 后自动打包并发布；也可以手动触发验证打包流程。
+# 版本号以 package.json 的 version 为准，.codex-plugin/plugin.json 由构建步骤校验。
+# 只有 main 上、且该版本还没有完整 Release 时才发布；重复推送同一版本只保留 CI 产物。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# 默认只读；只有 publish job 申请写权限，构建代码接触不到写仓库的 token。
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: 读取版本
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: 读取 package.json 版本
+        id: ver
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if [[ -z "${version}" ]]; then
+            echo "package.json 里没读到 version" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "版本 ${version}"
+
+  build:
+    name: 检查并打包
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: build-${{ github.ref == 'refs/heads/main' && 'main' || 'validate' }}-${{ needs.meta.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          run_install: false
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 运行完整检查
+        run: pnpm check
+
+      - name: 打包发布产物
+        env:
+          APP_VERSION: ${{ needs.meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${APP_VERSION}"
+          archive_name="codex-todo-${version}.zip"
+          preview_name="codex-todo-${version}-preview.html"
+
+          mkdir -p release
+          (cd dist && zip -qr "../release/${archive_name}" codex-todo)
+          cp dist/codex-todo-preview.html "release/${preview_name}"
+          (cd release && sha256sum "${archive_name}" "${preview_name}" > SHA256SUMS.txt)
+
+          unzip -t "release/${archive_name}"
+          unzip -l "release/${archive_name}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: codex-todo-${{ needs.meta.outputs.version }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 不是 main 上的构建，不发布
+        if: github.ref != 'refs/heads/main'
+        run: echo "::notice::不是 main 上的构建，只打包验证，不发布 Release。"
+
+  publish:
+    name: 发布 GitHub Release
+    needs: [meta, build]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-publish-${{ needs.meta.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: codex-todo-${{ needs.meta.outputs.version }}
+          path: release
+
+      - name: 判断是否需要发布
+        id: ver
+        env:
+          APP_VERSION: ${{ needs.meta.outputs.version }}
+          BUILD_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from "node:fs";
+          import { spawnSync } from "node:child_process";
+
+          const version = process.env.APP_VERSION ?? "";
+          const buildSha = process.env.BUILD_SHA ?? "";
+          const tag = `v${version}`;
+          const expectedAssets = [
+            `codex-todo-${version}.zip`,
+            `codex-todo-${version}-preview.html`,
+            "SHA256SUMS.txt",
+          ];
+
+          const versionMatch = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+          if (!versionMatch) {
+            console.error(`package.json version 不是有效的 SemVer：${version}`);
+            process.exit(1);
+          }
+          const isPrerelease = versionMatch[4] !== undefined;
+
+          function gh(args) {
+            return spawnSync("gh", args, { encoding: "utf8" });
+          }
+
+          function parseJson(stdout, description) {
+            try {
+              return JSON.parse(stdout);
+            } catch {
+              throw new Error(`${description} 返回了无效 JSON`);
+            }
+          }
+
+          let alreadyPublished = false;
+          let tagElsewhere = false;
+          const tagResult = gh(["api", `repos/{owner}/{repo}/git/ref/tags/${tag}`]);
+          if (tagResult.status === 0) {
+            const ref = parseJson(tagResult.stdout, `tag ${tag}`);
+            let tagCommit = ref.object?.sha;
+            if (ref.object?.type === "tag") {
+              const tagObjectResult = gh(["api", `repos/{owner}/{repo}/git/tags/${tagCommit}`]);
+              if (tagObjectResult.status !== 0) {
+                console.error(tagObjectResult.stderr);
+                process.exit(1);
+              }
+              const tagObject = parseJson(tagObjectResult.stdout, `tag object ${tag}`);
+              tagCommit = tagObject.object?.sha;
+            }
+            if (typeof tagCommit !== "string" || tagCommit.length === 0) {
+              console.error(`无法解析 tag ${tag} 指向的提交`);
+              process.exit(1);
+            }
+            tagElsewhere = tagCommit !== buildSha;
+
+            const releaseResult = gh([
+              "release", "view", tag,
+              "--json", "assets",
+              "--jq", ".assets[].name",
+            ]);
+            const names = new Set(releaseResult.stdout.split(/\s+/).filter(Boolean));
+            alreadyPublished = releaseResult.status === 0 && expectedAssets.every((name) => names.has(name));
+          } else if (!tagResult.stderr.includes("HTTP 404")) {
+            console.error(tagResult.stderr);
+            process.exit(1);
+          }
+
+          const publish = !alreadyPublished && !tagElsewhere;
+          appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            [
+              `tag=${tag}`,
+              `publish=${String(publish)}`,
+              `tag_elsewhere=${String(tagElsewhere)}`,
+              `already_published=${String(alreadyPublished)}`,
+              `is_prerelease=${String(isPrerelease)}`,
+            ].join("\n") + "\n",
+          );
+          console.log(
+            `版本 ${version}，tag ${tag}，已完整发布：${alreadyPublished}，` +
+            `tag 指向别处：${tagElsewhere}，本次发布：${publish}，预发布：${isPrerelease}`,
+          );
+          NODE
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        if: steps.ver.outputs.publish == 'true'
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          # 显式钉在本次构建的提交上，避免 main 在构建期间前进后 tag 指到新源码
+          target_commitish: ${{ github.sha }}
+          name: codex-todo ${{ needs.meta.outputs.version }}
+          generate_release_notes: true
+          prerelease: ${{ steps.ver.outputs.is_prerelease == 'true' }}
+          overwrite_files: true
+          files: |
+            release/codex-todo-${{ needs.meta.outputs.version }}.zip
+            release/codex-todo-${{ needs.meta.outputs.version }}-preview.html
+            release/SHA256SUMS.txt
+
+      - name: 校正 latest 指针
+        # 按版本号校正，避免两个版本并发发布时 latest 取决于谁后完成。
+        if: >-
+          steps.ver.outputs.publish == 'true' ||
+          steps.ver.outputs.already_published == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+
+          const output = execFileSync(
+            "gh",
+            [
+              "api", "--paginate",
+              "repos/{owner}/{repo}/releases?per_page=100",
+              "--jq", ".[] | [.tag_name, .prerelease, .draft] | @tsv",
+            ],
+            { encoding: "utf8" },
+          );
+
+          const candidates = [];
+          for (const line of output.split("\n")) {
+            const [tag, prerelease, draft] = line.split("\t");
+            if (!tag || prerelease === "true" || draft === "true") {
+              continue;
+            }
+            const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(tag);
+            if (!match) {
+              continue;
+            }
+            candidates.push({
+              tag,
+              parts: match.slice(1, 4).map(Number),
+            });
+          }
+
+          if (candidates.length === 0) {
+            console.log("没有可用的稳定 Release，跳过 latest 校正");
+            process.exit(0);
+          }
+
+          candidates.sort((left, right) => {
+            for (let index = 0; index < 3; index += 1) {
+              if (left.parts[index] !== right.parts[index]) {
+                return left.parts[index] - right.parts[index];
+              }
+            }
+            return 0;
+          });
+          const best = candidates[candidates.length - 1];
+          execFileSync("gh", ["release", "edit", best.tag, "--latest"], { stdio: "inherit" });
+          console.log(`latest 已校正为 ${best.tag}`);
+          NODE
+
+      - name: 没发 Release，说明原因
+        if: steps.ver.outputs.publish != 'true'
+        env:
+          ALREADY_PUBLISHED: ${{ steps.ver.outputs.already_published }}
+          TAG_ELSEWHERE: ${{ steps.ver.outputs.tag_elsewhere }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          APP_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          if [[ "${ALREADY_PUBLISHED}" == "true" ]]; then
+            echo "::notice::版本 ${APP_VERSION} 已有完整 Release，本次只保留 CI 产物。"
+            echo "::notice::要发新版本，请先更新 package.json 和 .codex-plugin/plugin.json 的版本并合并到 main。"
+          elif [[ "${TAG_ELSEWHERE}" == "true" ]]; then
+            echo "::error::tag ${TAG} 已存在且指向别的提交，拒绝发布与源码不一致的产物。"
+            echo "::error::请确认版本号是否写错，或手动处理已有 tag/Release 后重跑。"
+            exit 1
+          fi
